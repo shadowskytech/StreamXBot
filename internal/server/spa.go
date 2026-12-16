@@ -62,6 +62,7 @@ func isReservedNavigation(path string) bool {
 		path == "/openapi.json" ||
 		strings.HasPrefix(path, "/assets/") ||
 		strings.HasPrefix(path, "/auth/") ||
+		strings.HasPrefix(path, "/api/") ||
 		path == "/healthz" ||
 		path == "/invite" || strings.HasPrefix(path, "/invite/") ||
 		path == "/ws" || strings.HasPrefix(path, "/ws/") ||

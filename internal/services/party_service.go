@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -959,9 +960,25 @@ func (p *party) remove(memberID string) *partyMember {
 	}
 	delete(p.members, memberID)
 	if member.IsHost && len(p.members) > 0 {
-		for _, next := range p.members {
-			next.IsHost = true
-			break
+		var nextHost *partyMember
+		for _, candidate := range p.members {
+			if nextHost == nil {
+				nextHost = candidate
+				continue
+			}
+			if candidate.Connected != nextHost.Connected {
+				if candidate.Connected {
+					nextHost = candidate
+				}
+				continue
+			}
+			if candidate.JoinedAtMs < nextHost.JoinedAtMs ||
+				(candidate.JoinedAtMs == nextHost.JoinedAtMs && candidate.MemberID < nextHost.MemberID) {
+				nextHost = candidate
+			}
+		}
+		if nextHost != nil {
+			nextHost.IsHost = true
 		}
 	}
 	p.touch()
@@ -1184,9 +1201,9 @@ func (s *partyStore) memberCount() int {
 }
 
 func (s *partyStore) sweep(now int64) (changed []*party, removed []string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for code, p := range s.parties {
+	parties := s.all()
+	var expiredCandidates []*party
+	for _, p := range parties {
 		p.mu.Lock()
 		expired := p.expiredMembers(now)
 		for _, member := range expired {
@@ -1195,11 +1212,25 @@ func (s *partyStore) sweep(now int64) (changed []*party, removed []string) {
 		if len(expired) > 0 {
 			changed = append(changed, p)
 		}
-		expiredParty := p.isExpired(now)
+		if p.isExpired(now) {
+			expiredCandidates = append(expiredCandidates, p)
+		}
 		p.mu.Unlock()
-		if expiredParty {
-			delete(s.parties, code)
-			removed = append(removed, code)
+	}
+	if len(expiredCandidates) == 0 {
+		return changed, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, p := range expiredCandidates {
+		if current, ok := s.parties[p.code]; ok && current == p {
+			p.mu.Lock()
+			stillExpired := p.isExpired(now)
+			p.mu.Unlock()
+			if stillExpired {
+				delete(s.parties, p.code)
+				removed = append(removed, p.code)
+			}
 		}
 	}
 	return changed, removed
@@ -1223,9 +1254,7 @@ func (c *partySafeConn) writeJSON(payload any) error {
 }
 
 func (c *partySafeConn) close() {
-	c.mu.Lock()
-	_ = c.conn.Close(websocket.StatusNormalClosure, "done")
-	c.mu.Unlock()
+	_ = c.conn.CloseNow()
 }
 
 type partyHub struct {
@@ -1300,6 +1329,13 @@ func (h *partyHub) activeCodes() []string {
 	return out
 }
 
+func (h *partyHub) hasMember(code, memberID string) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	room := h.sockets[code]
+	return room != nil && room[memberID] != nil
+}
+
 func (h *partyHub) send(code, memberID string, payload any) {
 	h.mu.RLock()
 	room := h.sockets[code]
@@ -1309,7 +1345,10 @@ func (h *partyHub) send(code, memberID string, payload any) {
 	}
 	h.mu.RUnlock()
 	if target != nil {
-		_ = target.writeJSON(payload)
+		if err := target.writeJSON(payload); err != nil {
+			h.detach(code, memberID, target)
+			target.close()
+		}
 	}
 }
 
@@ -1327,27 +1366,34 @@ func (h *partyHub) closeMember(code, memberID string) {
 }
 
 func (h *partyHub) broadcast(code string, payload any, skipMemberID string) {
+	type targetEntry struct {
+		memberID string
+		conn     *partySafeConn
+	}
 	h.mu.RLock()
 	room := h.sockets[code]
 	if len(room) == 0 {
 		h.mu.RUnlock()
 		return
 	}
-	targets := make([]*partySafeConn, 0, len(room))
+	targets := make([]targetEntry, 0, len(room))
 	for memberID, safe := range room {
 		if memberID == skipMemberID {
 			continue
 		}
-		targets = append(targets, safe)
+		targets = append(targets, targetEntry{memberID: memberID, conn: safe})
 	}
 	h.mu.RUnlock()
 	var wg sync.WaitGroup
-	for _, safe := range targets {
+	for _, target := range targets {
 		wg.Add(1)
-		go func(conn *partySafeConn) {
+		go func(entry targetEntry) {
 			defer wg.Done()
-			_ = conn.writeJSON(payload)
-		}(safe)
+			if err := entry.conn.writeJSON(payload); err != nil {
+				h.detach(code, entry.memberID, entry.conn)
+				entry.conn.close()
+			}
+		}(target)
 	}
 	wg.Wait()
 }
@@ -1364,15 +1410,17 @@ type partyPresenceTracker struct {
 	seen       map[[16]byte]partyPresenceEntry
 	windowMS   int64
 	maxEntries int
-	counts     partyPresenceCounts
+	counts     atomic.Pointer[partyPresenceCounts]
 }
 
 func newPartyPresenceTracker(window time.Duration, maxEntries int) *partyPresenceTracker {
-	return &partyPresenceTracker{
+	t := &partyPresenceTracker{
 		seen:       make(map[[16]byte]partyPresenceEntry),
 		windowMS:   window.Milliseconds(),
 		maxEntries: maxEntries,
 	}
+	t.counts.Store(&partyPresenceCounts{})
+	return t
 }
 
 func parsePartyUUID(value string) ([16]byte, bool) {
@@ -1434,11 +1482,11 @@ func (t *partyPresenceTracker) sweep(nowMs int64) {
 	}
 	t.mu.Unlock()
 	counts.Online = counts.Android + counts.PC
-	t.counts = counts
+	t.counts.Store(&counts)
 }
 
 func (t *partyPresenceTracker) snapshot() partyPresenceCounts {
-	return t.counts
+	return *t.counts.Load()
 }
 
 // Health returns basic service statistics.
@@ -1667,12 +1715,15 @@ func (s *PartyService) ServeWebSocket(ctx context.Context, p *party, member *par
 		s.hub.detach(p.code, member.MemberID, safe)
 		safe.close()
 		p.mu.Lock()
-		if current, perr := p.authenticate(member.Token); perr == nil {
+		var frame map[string]any
+		if current, ok := p.members[member.MemberID]; ok && !s.hub.hasMember(p.code, member.MemberID) {
 			p.markConnected(current, false)
+			frame = s.membersFrame(p)
 		}
-		frame := s.membersFrame(p)
 		p.mu.Unlock()
-		s.hub.broadcast(p.code, frame, "")
+		if frame != nil {
+			s.hub.broadcast(p.code, frame, "")
+		}
 	}()
 
 	idle := time.Duration(s.cfg.PartyConnectionIdleMS) * time.Millisecond
@@ -1740,6 +1791,7 @@ func (s *PartyService) StartHeartbeat(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			var wg sync.WaitGroup
 			for _, p := range s.store.all() {
 				if len(s.hub.membersOnline(p.code)) == 0 {
 					continue
@@ -1747,8 +1799,13 @@ func (s *PartyService) StartHeartbeat(ctx context.Context) {
 				p.mu.Lock()
 				frame := s.stateFrame(p)
 				p.mu.Unlock()
-				s.hub.broadcast(p.code, frame, "")
+				wg.Add(1)
+				go func(code string, payload map[string]any) {
+					defer wg.Done()
+					s.hub.broadcast(code, payload, "")
+				}(p.code, frame)
 			}
+			wg.Wait()
 		}
 	}
 }
@@ -1771,6 +1828,11 @@ func (s *PartyService) StartSweeper(ctx context.Context) {
 				s.hub.broadcast(p.code, frame, "")
 			}
 			for _, code := range removed {
+				s.hub.broadcast(code, map[string]any{
+					"type":    frameBye,
+					"reason":  "expired",
+					"message": "This party has expired.",
+				}, "")
 				s.hub.dropParty(code)
 			}
 			active := make(map[string]bool, len(s.store.all()))
@@ -1880,9 +1942,13 @@ func (s *PartyService) handleSocketFrame(p *party, member *partyMember, safe *pa
 	if kind == "" {
 		return
 	}
+	var reply map[string]any
+	var broadcasts []map[string]any
+	var kickedTargetID string
+
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if !p.spendFrameBudget(member) {
+		p.mu.Unlock()
 		_ = safe.writeJSON(map[string]any{
 			"type":    frameError,
 			"error":   "rate_limited",
@@ -1894,15 +1960,15 @@ func (s *PartyService) handleSocketFrame(p *party, member *partyMember, safe *pa
 
 	switch kind {
 	case framePing:
-		_ = safe.writeJSON(map[string]any{
+		reply = map[string]any{
 			"type":     framePong,
 			"clientMs": frame["clientMs"],
 			"serverMs": s.clock.NowMs(),
-		})
+		}
 	case frameSync:
-		_ = safe.writeJSON(s.stateFrame(p))
+		reply = s.stateFrame(p)
 	case frameSyncQueue:
-		_ = safe.writeJSON(s.queueFrame(p))
+		reply = s.queueFrame(p)
 	case frameReport:
 		position, ok := frame["positionMs"].(float64)
 		if ok && p.playback.IsPlaying {
@@ -1913,12 +1979,12 @@ func (s *PartyService) handleSocketFrame(p *party, member *partyMember, safe *pa
 		}
 	case frameControl:
 		if !p.spendControlBudget(member) {
-			_ = safe.writeJSON(map[string]any{
+			reply = map[string]any{
 				"type":    frameError,
 				"error":   "rate_limited",
 				"message": "Too many controls at once.",
-			})
-			return
+			}
+			break
 		}
 		queueBefore := p.playback.QueueSeq
 		action, _ := frame["action"].(string)
@@ -1926,20 +1992,39 @@ func (s *PartyService) handleSocketFrame(p *party, member *partyMember, safe *pa
 		if success {
 			p.touch()
 			if p.playback.QueueSeq != queueBefore {
-				s.hub.broadcast(p.code, s.queueFrame(p), "")
+				broadcasts = append(broadcasts, s.queueFrame(p))
 			}
-			s.hub.broadcast(p.code, s.stateFrame(p), "")
+			broadcasts = append(broadcasts, s.stateFrame(p))
 			if action == actionKick || action == actionSetMax || action == actionSetHostOnly {
-				s.hub.broadcast(p.code, s.membersFrame(p), "")
+				broadcasts = append(broadcasts, s.membersFrame(p))
 			}
-			s.hub.broadcast(p.code, s.activityFrame(member, action, frame), "")
+			if action == actionKick {
+				kickedTargetID, _ = frame["memberId"].(string)
+			}
+			broadcasts = append(broadcasts, s.activityFrame(member, action, frame))
 		} else if code != "" {
-			_ = safe.writeJSON(map[string]any{
+			reply = map[string]any{
 				"type":    frameError,
 				"error":   code,
 				"message": message,
-			})
+			}
 		}
+	}
+	p.mu.Unlock()
+
+	if reply != nil {
+		_ = safe.writeJSON(reply)
+	}
+	if kickedTargetID != "" {
+		s.hub.send(p.code, kickedTargetID, map[string]any{
+			"type":    frameBye,
+			"reason":  "kicked",
+			"message": "The host removed you from this party.",
+		})
+		s.hub.closeMember(p.code, kickedTargetID)
+	}
+	for _, msg := range broadcasts {
+		s.hub.broadcast(p.code, msg, "")
 	}
 }
 
@@ -2101,12 +2186,6 @@ func (s *PartyService) applyControl(p *party, member *partyMember, action string
 		if p.remove(targetID) == nil {
 			return false, "not_found", "That listener is no longer in this party."
 		}
-		s.hub.send(p.code, targetID, map[string]any{
-			"type":    frameBye,
-			"reason":  "kicked",
-			"message": "The host removed you from this party.",
-		})
-		s.hub.closeMember(p.code, targetID)
 		return true, "", ""
 	default:
 		return false, "unknown_action", fmt.Sprintf("Unknown control action '%s'", action)

@@ -27,12 +27,13 @@ var log = logger.New("server")
 
 // Server encapsulates the Chi router, config, and database handle.
 type Server struct {
-	Router  *chi.Mux
-	Config  *config.Config
-	DB      *database.Client
-	TG      *telegram.Service
-	distDir string
-	start   time.Time
+	Router      *chi.Mux
+	Config      *config.Config
+	DB          *database.Client
+	TG          *telegram.Service
+	distDir     string
+	start       time.Time
+	partyCancel context.CancelFunc
 }
 
 // New creates and configures a new HTTP router with middlewares and modular routes.
@@ -85,11 +86,13 @@ func New(cfg *config.Config, db *database.Client, tg *telegram.Service, filter *
 
 	// Listen Together / party server (wire-compatible with StreamX clients).
 	// This is in-memory and does not depend on MongoDB.
+	partyCtx, partyCancel := context.WithCancel(context.Background())
+	s.partyCancel = partyCancel
 	partySvc := services.NewPartyService(cfg)
 	partyHandler := handlers.NewPartyHandler(partySvc, cfg)
 	partyHandler.Routes(r)
-	go partySvc.StartHeartbeat(context.Background())
-	go partySvc.StartSweeper(context.Background())
+	go partySvc.StartHeartbeat(partyCtx)
+	go partySvc.StartSweeper(partyCtx)
 
 	// API Documentation Routes (Swagger UI & ReDoc)
 	r.Get("/docs", s.handleDocs)
@@ -205,6 +208,13 @@ func New(cfg *config.Config, db *database.Client, tg *telegram.Service, filter *
 	})
 
 	return s
+}
+
+// Stop cancels background server loops such as the party heartbeat and sweeper.
+func (s *Server) Stop() {
+	if s.partyCancel != nil {
+		s.partyCancel()
+	}
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {

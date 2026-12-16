@@ -148,6 +148,7 @@ func main() {
 	}
 
 	srv := server.New(cfg, dbClient, tgService, accessFilter)
+	defer srv.Stop()
 	httpServer := &http.Server{
 		Addr:         fmt.Sprintf(":%s", cfg.Port),
 		Handler:      srv.Router,

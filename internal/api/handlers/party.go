@@ -249,6 +249,10 @@ func (h *PartyHandler) browserOriginAllowed(origin string) bool {
 	if h.cfg == nil {
 		return false
 	}
+	if len(h.cfg.PartyAllowedOrigins) == 0 {
+		cors := strings.TrimSpace(h.cfg.CorsOrigin)
+		return cors == "*" || (cors != "" && origin == cors)
+	}
 	for _, allowed := range h.cfg.PartyAllowedOrigins {
 		if origin == allowed {
 			return true
@@ -497,6 +501,9 @@ func (h *PartyHandler) InviteLanding(w http.ResponseWriter, r *http.Request) {
 // WebSocketParty upgrades a party socket after validating the party bearer token.
 func (h *PartyHandler) WebSocketParty(w http.ResponseWriter, r *http.Request) {
 	token := parsePartyBearer(r)
+	if token == "" {
+		token = strings.TrimSpace(r.URL.Query().Get("token"))
+	}
 	if token == "" {
 		http.Error(w, "missing token", http.StatusUnauthorized)
 		return
