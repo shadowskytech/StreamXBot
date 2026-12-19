@@ -1,60 +1,40 @@
-<h1 align="center">StreamGO</h1>
+# StreamXBot (StreamGO)
 
-<p align="center">A Go server for streaming music from Telegram. It stores track details in MongoDB and serves the WebX music player.</p>
+Minimal Go server for streaming music from Telegram with MongoDB metadata and built-in Listen Together (Jam).  
+Forked from [StreamXProject/StreamXBot](https://github.com/StreamXProject/StreamXBot) for [shadowskytech/StreamX](https://github.com/shadowskytech/StreamX).
 
-<p align="center"><a href="https://github.com/StreamXProject/StreamX">StreamX for Android</a></p>
+## Features
 
-StreamXBot's Go version, called StreamGO. The previous Python source is on [`legacy/python`](https://github.com/StreamXProject/StreamXBot/tree/legacy/python).
+- Stream audio from Telegram channels/groups with HTTP `Range` support
+- No-login Listen Together / Jam (`/api/parties`, `/ws/parties/{code}`) on port `8000`
+- Disk LRU track cache (`stream_media/track_cache`), coalesced downloads, and next-track pre-warming
+- Native ALAC passthrough when `X-StreamX-Client` is `android-native` or `exoplayer`
+- Search, playlists, favourites, history, and Telegram bot management
 
-- Search tracks, artists, and albums.
-- Save playlists and favourites.
-- View lyrics, listening history, and recaps.
-- Manage music sources and user access through a Telegram bot.
+## Run with Docker (GHCR)
 
-## Run locally
-
-You need Go 1.25 or newer, MongoDB, FFmpeg, SoX and MediaInfo.
+GitHub Actions builds and publishes multi-arch images (`linux/amd64`, `linux/arm64`) to `ghcr.io/shadowskytech/streamxbot` (without WebX).
 
 ```sh
 cp .env.example .env
+# configure MONGO_URI, API_ID, API_HASH, BOT_TOKEN, CHANNEL_ID, OWNER_ID, SECRET_KEY
+docker compose pull && docker compose up -d
 ```
 
-Edit `.env` and set:
+Optional Jam env vars: `JAM_TRUST_PROXY`, `JAM_PUBLIC_ORIGIN`, `JAM_PLAY_LEAD_MS`.  
+MongoDB runs separately and must be reachable via `MONGO_URI`.
 
-| Variable | Value |
-| --- | --- |
-| `MONGO_URI` | Your MongoDB connection string |
-| `API_ID`, `API_HASH` | Your Telegram API credentials |
-| `BOT_TOKEN` | Your Telegram bot token |
-| `CHANNEL_ID` | The channel or group to read music from |
-| `OWNER_ID` | Your Telegram user ID |
-| `SECRET_KEY` | A long, random secret for login tokens |
+## Run Locally
 
-Add the bot to your music channel or group. From the project folder, install and run:
+Requires Go 1.25+, MongoDB, FFmpeg, SoX, and MediaInfo.
 
 ```sh
-go install ./cmd/server
-server
+cp .env.example .env
+go run ./cmd/server
 ```
 
-Make sure your Go bin folder (`go env GOBIN`, or `$(go env GOPATH)/bin` if unset) is in your `PATH`. Run `server` from the folder containing `.env`.
+## Endpoints
 
-The server runs at [localhost:8000](http://localhost:8000). Send audio to the configured channel or group to add tracks. Send `/help` to the bot for commands.
-
-To use the web player, place a WebX build in `dist/` with `dist/index.html` present. Cloudflare R2 is optional for storing artwork; its settings are in `.env.example`.
-
-## Docker
-
-Use the same `.env`, with a `MONGO_URI` the container can reach. Compose runs only StreamGO; MongoDB must run separately.
-
-```sh
-docker compose up -d --build
-```
-
-The image builds and includes WebX. Set environment variables in your hosting service when deploying on Render or Heroku.
-
-## API
-
-- [API docs](http://localhost:8000/docs)
-- [OpenAPI spec](http://localhost:8000/openapi.json)
-- [Service status](http://localhost:8000/health)
+- Health: `/health` and `/healthz`
+- Docs / OpenAPI: `/docs` and `/openapi.json`
+- Jam: `/api/parties`, `/ws/parties/{code}`, `/invite/{code}`
