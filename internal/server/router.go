@@ -122,6 +122,11 @@ func New(cfg *config.Config, db *database.Client, tg *telegram.Service, filter *
 		alacSvc := services.NewALACService(cfg, tg, "stream_media")
 		streamSvc := services.NewStreamService(trackRepo, tg)
 		streamSvc.SetALACService(alacSvc)
+		partySvc.SetWarmTrackFunc(func(trackID string) {
+			warmCtx, warmCancel := context.WithTimeout(partyCtx, 2*time.Minute)
+			defer warmCancel()
+			streamSvc.WarmTrack(warmCtx, trackID)
+		})
 		artistAlbumSvc := services.NewArtistAlbumService(artistAlbumRepo, trackRepo)
 		favPlaylistSvc := services.NewFavouritePlaylistService(favRepo, trackRepo, artistAlbumRepo)
 		authSvc := services.NewAuthService(cfg, userRepo)

@@ -5,14 +5,19 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/gotd/td/tg"
@@ -30,25 +35,46 @@ var rangeRegex = regexp.MustCompile(`(?i)^bytes\s*=\s*(\d*)\s*-\s*(\d*)$`)
 // ErrRangeNotSatisfiable is returned when the requested byte range is outside the file bounds.
 var ErrRangeNotSatisfiable = errors.New("range not satisfiable")
 
+const (
+	defaultTrackCacheMaxBytes int64 = 1536 * 1024 * 1024 // 1.5 GB
+	defaultTrackCacheMaxFiles int   = 100
+	defaultTrackCacheMinFree  int64 = 5 * 1024 * 1024 * 1024 // 5 GB safety headroom
+	trackDownloadLinger             = 10 * time.Second
+)
+
 // StreamService coordinates audio range parsing and streaming.
 type StreamService struct {
-	repo        repository.TrackRepository
-	tgService   *telegram.Service
-	alacService *ALACService
-	mediaDir    string
+	repo          repository.TrackRepository
+	tgService     *telegram.Service
+	alacService   *ALACService
+	mediaDir      string
+	trackCacheDir string
+	cacheMaxBytes int64
+	cacheMaxFiles int
+	minFreeBytes  int64
+	inflight      sync.Map // trackID -> *trackDownload
+	pruneMu       sync.Mutex
 }
 
 // NewStreamService creates a new StreamService.
 func NewStreamService(repo repository.TrackRepository, tg *telegram.Service) *StreamService {
 	mediaDir := "stream_media"
+	trackCacheDir := filepath.Join(mediaDir, "track_cache")
 	_ = os.MkdirAll(mediaDir, 0755)
 	_ = os.MkdirAll(filepath.Join(mediaDir, "alac_cache"), 0755)
+	_ = os.MkdirAll(trackCacheDir, 0755)
 
-	return &StreamService{
-		repo:      repo,
-		tgService: tg,
-		mediaDir:  mediaDir,
+	s := &StreamService{
+		repo:          repo,
+		tgService:     tg,
+		mediaDir:      mediaDir,
+		trackCacheDir: trackCacheDir,
+		cacheMaxBytes: defaultTrackCacheMaxBytes,
+		cacheMaxFiles: defaultTrackCacheMaxFiles,
+		minFreeBytes:  defaultTrackCacheMinFree,
 	}
+	go s.sweepTempTrackCache()
+	return s
 }
 
 // SetALACService attaches the ALACService to StreamService.
@@ -307,6 +333,11 @@ func (s *StreamService) StreamTrack(w http.ResponseWriter, r *http.Request, trac
 		}
 	}
 
+	// For non-decoded tracks, serve from hot track cache before hitting Telegram.
+	if s.serveCachedTrack(w, r, track, filename, mimeType) {
+		return
+	}
+
 	// 4. Handle Range Header
 	rangeHeader := r.Header.Get("Range")
 	var byteRange *ByteRange
@@ -388,7 +419,15 @@ func (s *StreamService) StreamTrack(w http.ResponseWriter, r *http.Request, trac
 
 	w.WriteHeader(status)
 
-	// Stream chunks directly from Telegram to HTTP Response
+	// Stream chunks directly from Telegram (coalesced through hot track cache when headroom allows)
+	var startOffset int64
+	if byteRange != nil {
+		startOffset = byteRange.Start
+	}
+	if s.canUseTrackCache() && s.shouldUseTrackCache(track.ID, startOffset) {
+		s.streamWithCache(ctx, w, track, byteRange, totalSize)
+		return
+	}
 	s.streamFromTelegram(ctx, w, track, byteRange, totalSize)
 }
 
@@ -408,6 +447,26 @@ func (s *StreamService) streamFromTelegram(
 	}
 
 	logStream.Infof("streaming track %s: offset=%d, length=%d", track.ID, startOffset, bytesRemaining)
+	flusher, _ := w.(http.Flusher)
+
+	_, _ = s.downloadFromTelegram(ctx, track, startOffset, bytesRemaining, func(data []byte) error {
+		if _, writeErr := w.Write(data); writeErr != nil {
+			return writeErr
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+		return nil
+	})
+}
+
+func (s *StreamService) downloadFromTelegram(
+	ctx context.Context,
+	track *models.Track,
+	startOffset int64,
+	bytesRemaining int64,
+	onChunk func([]byte) error,
+) (int64, error) {
 
 	// 1. Prefer acquiring a worker that already has a mapped file_id
 	var worker *telegram.ClientWorker
@@ -482,13 +541,13 @@ func (s *StreamService) streamFromTelegram(
 
 	if fileID == "" {
 		logStream.Errorf("track %s has no telegram file_id", track.ID)
-		return
+		return 0, errors.New("missing telegram file_id")
 	}
 
 	decoded, err := telegram.DecodeFileID(fileID)
 	if err != nil {
 		logStream.Errorf("failed to decode file_id for track %s: %v", track.ID, err)
-		return
+		return 0, err
 	}
 
 	location := &tg.InputDocumentFileLocation{
@@ -497,8 +556,6 @@ func (s *StreamService) streamFromTelegram(
 		FileReference: decoded.FileReference,
 	}
 
-	flusher, _ := w.(http.Flusher)
-
 	// MTProto UploadGetFile requires offset to be divisible by 4096 (4KB),
 	// and no request may cross a 1MB (1048576 byte) boundary.
 	const maxChunkSize = 512 * 1024 // 512 KB
@@ -506,11 +563,12 @@ func (s *StreamService) streamFromTelegram(
 	chunkOffset := (startOffset / 4096) * 4096
 	skipBytes := startOffset - chunkOffset
 	refreshed := false
+	var totalWritten int64
 
 	for bytesRemaining > 0 {
 		select {
 		case <-ctx.Done():
-			return
+			return totalWritten, ctx.Err()
 		default:
 		}
 
@@ -551,14 +609,14 @@ func (s *StreamService) streamFromTelegram(
 				}
 			}
 			if errors.Is(fetchErr, context.Canceled) || ctx.Err() != nil {
-				return
+				return totalWritten, fetchErr
 			}
 			time.Sleep(200 * time.Millisecond)
 		}
 
 		if fetchErr != nil {
 			logStream.Warnf("UploadGetFile failed after retries for track %s at offset %d: %v", track.ID, chunkOffset, fetchErr)
-			return
+			return totalWritten, fetchErr
 		}
 
 		var data []byte
@@ -567,7 +625,7 @@ func (s *StreamService) streamFromTelegram(
 			data = f.Bytes
 		default:
 			logStream.Warnf("unexpected UploadGetFile result type %T for track %s", res, track.ID)
-			return
+			return totalWritten, fmt.Errorf("unexpected UploadGetFile result type %T", res)
 		}
 
 		rawLen := len(data)
@@ -597,22 +655,424 @@ func (s *StreamService) streamFromTelegram(
 			sanitizeFLACHeader(data)
 		}
 
-		written, writeErr := w.Write(data)
-		if flusher != nil {
-			flusher.Flush()
-		}
-		if writeErr != nil {
-			// Client disconnected (e.g. stopped playback, navigated away, or seeked)
-			return
+		if err := onChunk(data); err != nil {
+			return totalWritten, err
 		}
 
-		bytesRemaining -= int64(written)
+		totalWritten += int64(len(data))
+		bytesRemaining -= int64(len(data))
 		chunkOffset += int64(rawLen)
 
 		// If Telegram returned fewer bytes than requested limit, it was the final chunk of the file
 		if rawLen < currentLimit {
 			break
 		}
+	}
+	return totalWritten, nil
+}
+
+type trackDownload struct {
+	mu          sync.Mutex
+	cond        *sync.Cond
+	trackID     string
+	cachePath   string
+	tmpPath     string
+	written     int64
+	done        bool
+	err         error
+	readers     int
+	warm        bool
+	canceled    bool
+	lingerTimer *time.Timer
+	ctx         context.Context
+	cancel      context.CancelFunc
+}
+
+func safeTrackKey(trackID string) string {
+	r := strings.NewReplacer("/", "_", "\\", "_", "..", "_")
+	cleaned := r.Replace(strings.TrimSpace(trackID))
+	if cleaned == "" {
+		return "unknown"
+	}
+	return cleaned
+}
+
+func knownTrackSize(track *models.Track) int64 {
+	if track == nil {
+		return 0
+	}
+	if track.Audio.FileSize > 0 {
+		return track.Audio.FileSize
+	}
+	if track.Telegram.FileSize > 0 {
+		return track.Telegram.FileSize
+	}
+	return 0
+}
+
+func (s *StreamService) trackCachePath(trackID string) string {
+	return filepath.Join(s.trackCacheDir, safeTrackKey(trackID)+".cache")
+}
+
+func (s *StreamService) canUseTrackCache() bool {
+	if s.trackCacheDir == "" {
+		return false
+	}
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(s.trackCacheDir, &st); err != nil {
+		return false
+	}
+	avail := uint64(st.Bavail) * uint64(st.Bsize)
+	return avail >= uint64(s.minFreeBytes)
+}
+
+func (s *StreamService) serveCachedTrack(w http.ResponseWriter, r *http.Request, track *models.Track, filename, mimeType string) bool {
+	if s.trackCacheDir == "" || track == nil {
+		return false
+	}
+	cachePath := s.trackCachePath(track.ID)
+	info, err := os.Stat(cachePath)
+	if err != nil || info.IsDir() || info.Size() <= 0 {
+		return false
+	}
+	if expected := knownTrackSize(track); expected > 0 && info.Size() != expected {
+		_ = os.Remove(cachePath)
+		return false
+	}
+	f, err := os.Open(cachePath)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+
+	now := time.Now()
+	_ = os.Chtimes(cachePath, now, now)
+
+	w.Header().Set("Content-Type", mimeType)
+	w.Header().Set("Accept-Ranges", "bytes")
+	if w.Header().Get("Content-Disposition") == "" {
+		fallback := strings.ReplaceAll(filename, `"`, `_`)
+		encoded := url.QueryEscape(filename)
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`inline; filename="%s"; filename*=UTF-8''%s`, fallback, encoded))
+	}
+
+	if r.Method != http.MethodHead {
+		go func(tid string) {
+			timeoutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = s.repo.IncrementPlayCount(timeoutCtx, tid)
+		}(track.ID)
+	}
+
+	http.ServeContent(w, r, filename, info.ModTime(), f)
+	return true
+}
+
+func (s *StreamService) acquireTrackDownload(track *models.Track, warm bool) (*trackDownload, error) {
+	for {
+		if existingRaw, ok := s.inflight.Load(track.ID); ok {
+			existing := existingRaw.(*trackDownload)
+			existing.mu.Lock()
+			if existing.canceled {
+				existing.mu.Unlock()
+				s.inflight.CompareAndDelete(track.ID, existing)
+				continue
+			}
+			if !warm {
+				existing.readers++
+			} else {
+				existing.warm = true
+			}
+			if existing.lingerTimer != nil {
+				existing.lingerTimer.Stop()
+				existing.lingerTimer = nil
+			}
+			existing.mu.Unlock()
+			return existing, nil
+		}
+
+		dlCtx, dlCancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		tmpPath := filepath.Join(s.trackCacheDir, fmt.Sprintf("%s.tmp_%d_%d", safeTrackKey(track.ID), os.Getpid(), time.Now().UnixNano()))
+		tmpFile, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+		if err != nil {
+			dlCancel()
+			return nil, err
+		}
+
+		dl := &trackDownload{
+			trackID:   track.ID,
+			cachePath: s.trackCachePath(track.ID),
+			tmpPath:   tmpPath,
+			warm:      warm,
+			ctx:       dlCtx,
+			cancel:    dlCancel,
+		}
+		if !warm {
+			dl.readers = 1
+		}
+		dl.cond = sync.NewCond(&dl.mu)
+
+		actual, loaded := s.inflight.LoadOrStore(track.ID, dl)
+		if loaded {
+			dlCancel()
+			_ = tmpFile.Close()
+			_ = os.Remove(tmpPath)
+			existing := actual.(*trackDownload)
+			existing.mu.Lock()
+			if existing.canceled {
+				existing.mu.Unlock()
+				s.inflight.CompareAndDelete(track.ID, existing)
+				continue
+			}
+			if !warm {
+				existing.readers++
+			} else {
+				existing.warm = true
+			}
+			if existing.lingerTimer != nil {
+				existing.lingerTimer.Stop()
+				existing.lingerTimer = nil
+			}
+			existing.mu.Unlock()
+			return existing, nil
+		}
+
+		go s.runTrackDownload(dl, track, tmpFile)
+		return dl, nil
+	}
+}
+
+func (s *StreamService) runTrackDownload(dl *trackDownload, track *models.Track, tmpFile *os.File) {
+	defer func() {
+		dl.cancel()
+		s.inflight.CompareAndDelete(track.ID, dl)
+	}()
+
+	writtenTotal, dlErr := s.downloadFromTelegram(dl.ctx, track, 0, math.MaxInt64, func(data []byte) error {
+		if _, err := tmpFile.Write(data); err != nil {
+			return err
+		}
+		dl.mu.Lock()
+		dl.written += int64(len(data))
+		dl.cond.Broadcast()
+		dl.mu.Unlock()
+		return nil
+	})
+	_ = tmpFile.Close()
+
+	if dlErr == nil && writtenTotal > 0 {
+		if renameErr := os.Rename(dl.tmpPath, dl.cachePath); renameErr == nil {
+			now := time.Now()
+			_ = os.Chtimes(dl.cachePath, now, now)
+			go s.pruneTrackCacheIfNeeded()
+		} else {
+			_ = os.Remove(dl.tmpPath)
+		}
+	} else {
+		_ = os.Remove(dl.tmpPath)
+	}
+
+	dl.mu.Lock()
+	dl.done = true
+	dl.err = dlErr
+	if dl.lingerTimer != nil {
+		dl.lingerTimer.Stop()
+		dl.lingerTimer = nil
+	}
+	dl.cond.Broadcast()
+	dl.mu.Unlock()
+}
+
+func (s *StreamService) shouldUseTrackCache(trackID string, startOffset int64) bool {
+	if startOffset <= 512*1024 {
+		return true
+	}
+	if existingRaw, ok := s.inflight.Load(trackID); ok {
+		dl := existingRaw.(*trackDownload)
+		dl.mu.Lock()
+		ready := !dl.canceled && dl.written+2*1024*1024 >= startOffset
+		dl.mu.Unlock()
+		if ready {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *StreamService) streamWithCache(
+	ctx context.Context,
+	w http.ResponseWriter,
+	track *models.Track,
+	byteRange *ByteRange,
+	totalSize int64,
+) {
+	startOffset := int64(0)
+	bytesRemaining := totalSize
+	if byteRange != nil {
+		startOffset = byteRange.Start
+		bytesRemaining = byteRange.Length
+	}
+
+	dl, err := s.acquireTrackDownload(track, false)
+	if err != nil {
+		s.streamFromTelegram(ctx, w, track, byteRange, totalSize)
+		return
+	}
+
+	defer func() {
+		dl.mu.Lock()
+		if dl.readers > 0 {
+			dl.readers--
+		}
+		if dl.readers == 0 && !dl.warm && !dl.done && !dl.canceled {
+			// Grace period lets sequential Range chunk readers (e.g. 1 MiB ExoPlayer chunks) hand off without restarting from byte 0.
+			if dl.lingerTimer != nil {
+				dl.lingerTimer.Stop()
+			}
+			dl.lingerTimer = time.AfterFunc(trackDownloadLinger, func() {
+				dl.mu.Lock()
+				if dl.readers == 0 && !dl.warm && !dl.done && !dl.canceled {
+					dl.canceled = true
+					dl.cancel()
+					s.inflight.CompareAndDelete(track.ID, dl)
+				}
+				dl.lingerTimer = nil
+				dl.mu.Unlock()
+			})
+		}
+		dl.mu.Unlock()
+	}()
+
+	rf, openErr := os.Open(dl.tmpPath)
+	if openErr != nil {
+		rf, openErr = os.Open(dl.cachePath)
+		if openErr != nil {
+			s.streamFromTelegram(ctx, w, track, byteRange, totalSize)
+			return
+		}
+	}
+	defer rf.Close()
+
+	stopWake := context.AfterFunc(ctx, func() {
+		dl.mu.Lock()
+		dl.cond.Broadcast()
+		dl.mu.Unlock()
+	})
+	defer stopWake()
+
+	flusher, _ := w.(http.Flusher)
+	buf := make([]byte, 256*1024)
+	offset := startOffset
+	remaining := bytesRemaining
+
+	for remaining > 0 {
+		dl.mu.Lock()
+		for offset >= dl.written && !dl.done && ctx.Err() == nil {
+			dl.cond.Wait()
+		}
+		avail := dl.written
+		done := dl.done
+		dl.mu.Unlock()
+
+		if ctx.Err() != nil {
+			return
+		}
+		if offset >= avail {
+			if done {
+				return
+			}
+			continue
+		}
+
+		toRead := avail - offset
+		if toRead > remaining {
+			toRead = remaining
+		}
+		if toRead > int64(len(buf)) {
+			toRead = int64(len(buf))
+		}
+
+		n, readErr := rf.ReadAt(buf[:toRead], offset)
+		if n > 0 {
+			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
+				return
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+			offset += int64(n)
+			remaining -= int64(n)
+		}
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return
+		}
+	}
+}
+
+func (s *StreamService) sweepTempTrackCache() {
+	if s.trackCacheDir == "" {
+		return
+	}
+	entries, err := os.ReadDir(s.trackCacheDir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.Contains(entry.Name(), ".tmp_") {
+			_ = os.Remove(filepath.Join(s.trackCacheDir, entry.Name()))
+		}
+	}
+}
+
+func (s *StreamService) pruneTrackCacheIfNeeded() {
+	s.pruneMu.Lock()
+	defer s.pruneMu.Unlock()
+
+	entries, err := os.ReadDir(s.trackCacheDir)
+	if err != nil {
+		return
+	}
+
+	var files []cacheEntry
+	var totalSize int64
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".cache") {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		files = append(files, cacheEntry{
+			path:    filepath.Join(s.trackCacheDir, entry.Name()),
+			modTime: info.ModTime(),
+			size:    info.Size(),
+		})
+		totalSize += info.Size()
+	}
+
+	if len(files) <= s.cacheMaxFiles && totalSize <= s.cacheMaxBytes {
+		return
+	}
+
+	sort.Slice(files, func(i, j int) bool {
+		return files[i].modTime.Before(files[j].modTime)
+	})
+
+	prunedCount := 0
+	var prunedBytes int64
+	for _, f := range files {
+		if len(files)-prunedCount <= s.cacheMaxFiles && totalSize <= s.cacheMaxBytes {
+			break
+		}
+		if err := os.Remove(f.path); err == nil {
+			prunedCount++
+			prunedBytes += f.size
+			totalSize -= f.size
+		}
+	}
+	if prunedCount > 0 {
+		logStream.Infof("[Track-Cache-LRU] Pruned %d stale track(s), freed %.2f MB", prunedCount, float64(prunedBytes)/(1024*1024))
 	}
 }
 
@@ -621,7 +1081,7 @@ func (s *StreamService) GetTrack(ctx context.Context, id string) (*models.Track,
 	return s.repo.GetByID(ctx, id)
 }
 
-// WarmTrack pre-resolves track information, checks Telegram worker availability, and pre-transcodes ALAC tracks.
+// WarmTrack pre-resolves track information, checks Telegram worker availability, and pre-caches tracks.
 func (s *StreamService) WarmTrack(ctx context.Context, id string) {
 	track, err := s.repo.GetByID(ctx, id)
 	if err != nil || track == nil {
@@ -634,7 +1094,20 @@ func (s *StreamService) WarmTrack(ctx context.Context, id string) {
 			defer cancel()
 			_, _ = s.alacService.EnsureDecodedFLAC(bgCtx, track)
 		}()
+		return
 	}
+	if s.tgService == nil || !s.tgService.IsReady() || !s.canUseTrackCache() {
+		return
+	}
+	cachePath := s.trackCachePath(track.ID)
+	if info, statErr := os.Stat(cachePath); statErr == nil && info.Size() > 0 {
+		if expected := knownTrackSize(track); expected == 0 || info.Size() == expected {
+			now := time.Now()
+			_ = os.Chtimes(cachePath, now, now)
+			return
+		}
+	}
+	_, _ = s.acquireTrackDownload(track, true)
 }
 
 // sanitizeFLACHeader inspects FLAC metadata blocks and converts corrupt picture blocks (mime_len <= 0)

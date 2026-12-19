@@ -87,6 +87,12 @@ type PartyService struct {
 	presence        *partyPresenceTracker
 	createLimiter   *partyIPRateLimiter
 	presenceLimiter *partyIPRateLimiter
+	warmTrack       func(trackID string)
+}
+
+// SetWarmTrackFunc registers an asynchronous callback to pre-warm upcoming tracks.
+func (s *PartyService) SetWarmTrackFunc(fn func(trackID string)) {
+	s.warmTrack = fn
 }
 
 // NewPartyService creates the party service with upstream-compatible defaults.
@@ -1945,6 +1951,7 @@ func (s *PartyService) handleSocketFrame(p *party, member *partyMember, safe *pa
 	var reply map[string]any
 	var broadcasts []map[string]any
 	var kickedTargetID string
+	var warmTrackID string
 
 	p.mu.Lock()
 	if !p.spendFrameBudget(member) {
@@ -2001,6 +2008,7 @@ func (s *PartyService) handleSocketFrame(p *party, member *partyMember, safe *pa
 			if action == actionKick {
 				kickedTargetID, _ = frame["memberId"].(string)
 			}
+			warmTrackID = s.nextWarmTrackID(p, action)
 			broadcasts = append(broadcasts, s.activityFrame(member, action, frame))
 		} else if code != "" {
 			reply = map[string]any{
@@ -2026,6 +2034,25 @@ func (s *PartyService) handleSocketFrame(p *party, member *partyMember, safe *pa
 	for _, msg := range broadcasts {
 		s.hub.broadcast(p.code, msg, "")
 	}
+	if warmTrackID != "" && s.warmTrack != nil {
+		go s.warmTrack(warmTrackID)
+	}
+}
+
+func (s *PartyService) nextWarmTrackID(p *party, action string) string {
+	switch action {
+	case actionSetTrack, actionNext, actionPrevious, actionSetQueue, actionQueueAdd, actionQueueRemove, actionQueueMove:
+	default:
+		return ""
+	}
+	nextIdx := p.playback.QueueIndex + 1
+	if p.playback.QueueIndex < 0 && len(p.playback.Queue) > 0 {
+		nextIdx = 0
+	}
+	if nextIdx >= 0 && nextIdx < len(p.playback.Queue) && p.playback.Queue[nextIdx] != nil {
+		return p.playback.Queue[nextIdx].VideoID
+	}
+	return ""
 }
 
 func (s *PartyService) applyControl(p *party, member *partyMember, action string, frame map[string]any) (bool, string, string) {
