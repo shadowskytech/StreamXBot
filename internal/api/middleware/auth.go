@@ -2,10 +2,12 @@ package middleware
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"strings"
 
 	"streamgo/internal/api"
+	"streamgo/internal/config"
 	"streamgo/internal/services"
 )
 
@@ -91,6 +93,35 @@ func extractGuestPassword(r *http.Request) string {
 	return ""
 }
 
+// RequireAdminUserID verifies that the caller is an authenticated owner or sudo user (never a guest).
+func RequireAdminUserID(r *http.Request, cfg *config.Config) (int64, error) {
+	if IsGuest(r.Context()) {
+		return 0, fmt.Errorf("forbidden: administrator privileges required")
+	}
+
+	userID, ok := GetUserID(r.Context())
+	if !ok || userID <= 0 {
+		return 0, fmt.Errorf("authentication required")
+	}
+
+	if cfg == nil || (len(cfg.OwnerIDs) == 0 && len(cfg.SudoUsers) == 0) {
+		return 0, fmt.Errorf("forbidden: no administrators configured")
+	}
+
+	for _, oid := range cfg.OwnerIDs {
+		if oid == userID {
+			return userID, nil
+		}
+	}
+	for _, sid := range cfg.SudoUsers {
+		if sid == userID {
+			return userID, nil
+		}
+	}
+
+	return 0, fmt.Errorf("forbidden: administrator privileges required")
+}
+
 // RequireAuth enforces a valid authentication token or valid guest password.
 func RequireAuth(authSvc *services.AuthService) func(next http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
@@ -128,6 +159,11 @@ func RequireAuth(authSvc *services.AuthService) func(next http.Handler) http.Han
 				return
 			}
 
+			if err := authSvc.ValidateUserSession(r.Context(), claims); err != nil {
+				api.RespondError(w, http.StatusUnauthorized, "Session invalid, locked, or revoked")
+				return
+			}
+
 			ctx := WithUserID(r.Context(), claims.UserID)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
@@ -150,7 +186,7 @@ func OptionalAuth(authSvc *services.AuthService) func(next http.Handler) http.Ha
 				if claims, err := authSvc.VerifyTokenClaims(token); err == nil {
 					if claims.IsGuest {
 						ctx = WithGuest(ctx, true)
-					} else if claims.UserID > 0 {
+					} else if claims.UserID > 0 && authSvc.ValidateUserSession(ctx, claims) == nil {
 						ctx = WithUserID(ctx, claims.UserID)
 					}
 				}

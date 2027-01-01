@@ -5,6 +5,7 @@ on:
     branches: [main, dev/go-migration]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -19,6 +20,13 @@ jobs:
           go-version-file: go.mod
           check-latest: true
           cache: true
-      - run: go test ./...
+      - run: go test -race ./...
       - run: go vet ./...
-      - run: go build ./cmd/server
+      - run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o dist/streamxbot-linux-amd64 ./cmd/server
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o dist/streamxbot-linux-arm64 ./cmd/server
+      - uses: actions/upload-artifact@v4
+        with:
+          name: streamxbot-binaries
+          path: dist/streamxbot-linux-*
+          if-no-files-found: error

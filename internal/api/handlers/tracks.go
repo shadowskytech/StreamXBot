@@ -137,31 +137,8 @@ func (h *TrackHandler) Random(w http.ResponseWriter, r *http.Request) {
 
 // checkAdmin verifies caller has administrator privileges (consistent with access_control.go).
 func (h *TrackHandler) checkAdmin(r *http.Request) error {
-	if middleware.IsGuest(r.Context()) {
-		return nil
-	}
-
-	userID, ok := middleware.GetUserID(r.Context())
-	if !ok || userID <= 0 {
-		return fmt.Errorf("authentication required")
-	}
-
-	if h.cfg == nil || (len(h.cfg.OwnerIDs) == 0 && len(h.cfg.SudoUsers) == 0) {
-		return nil
-	}
-
-	for _, oid := range h.cfg.OwnerIDs {
-		if oid == userID {
-			return nil
-		}
-	}
-	for _, sid := range h.cfg.SudoUsers {
-		if sid == userID {
-			return nil
-		}
-	}
-
-	return fmt.Errorf("forbidden: administrator privileges required")
+	_, err := middleware.RequireAdminUserID(r, h.cfg)
+	return err
 }
 
 // Delete handles DELETE /tracks/{id}.

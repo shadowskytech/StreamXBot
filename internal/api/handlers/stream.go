@@ -48,7 +48,11 @@ func (h *StreamHandler) Routes(r chi.Router) {
 	r.With(optionalAuth).Get("/download/{id}", h.Download)
 	r.With(optionalAuth).Head("/download/{id}", h.Download)
 
-	r.Get("/tracks/{id}/warm", h.Warm)
+	if h.authSvc != nil {
+		r.With(middleware.RequireAuth(h.authSvc)).Get("/tracks/{id}/warm", h.Warm)
+	} else {
+		r.Get("/tracks/{id}/warm", h.Warm)
+	}
 }
 
 // Stream handles GET and HEAD /tracks/{id}/stream with HTTP Range support.
@@ -159,6 +163,10 @@ func (h *StreamHandler) Warm(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ready := h.streamService.IsTelegramReady()
-	go h.streamService.WarmTrack(context.Background(), trackID)
+	go func(tid string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		h.streamService.WarmTrack(ctx, tid)
+	}(trackID)
 	api.RespondJSON(w, http.StatusOK, map[string]any{"ok": true, "ready": ready})
 }

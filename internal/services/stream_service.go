@@ -36,8 +36,8 @@ var rangeRegex = regexp.MustCompile(`(?i)^bytes\s*=\s*(\d*)\s*-\s*(\d*)$`)
 var ErrRangeNotSatisfiable = errors.New("range not satisfiable")
 
 const (
-	defaultTrackCacheMaxBytes int64 = 1536 * 1024 * 1024 // 1.5 GB
-	defaultTrackCacheMaxFiles int   = 100
+	defaultTrackCacheMaxBytes int64 = 10 * 1024 * 1024 * 1024 // 10 GB
+	defaultTrackCacheMaxFiles int   = 1000
 	defaultTrackCacheMinFree  int64 = 5 * 1024 * 1024 * 1024 // 5 GB safety headroom
 	trackDownloadLinger             = 10 * time.Second
 )
@@ -54,6 +54,7 @@ type StreamService struct {
 	minFreeBytes  int64
 	inflight      sync.Map // trackID -> *trackDownload
 	pruneMu       sync.Mutex
+	warmSem       chan struct{}
 }
 
 // NewStreamService creates a new StreamService.
@@ -72,9 +73,23 @@ func NewStreamService(repo repository.TrackRepository, tg *telegram.Service) *St
 		cacheMaxBytes: defaultTrackCacheMaxBytes,
 		cacheMaxFiles: defaultTrackCacheMaxFiles,
 		minFreeBytes:  defaultTrackCacheMinFree,
+		warmSem:       make(chan struct{}, 2),
 	}
 	go s.sweepTempTrackCache()
 	return s
+}
+
+// ApplyCacheConfig overrides the default track cache limits when positive values are provided.
+func (s *StreamService) ApplyCacheConfig(maxBytes int64, maxFiles int, minFreeBytes int64) {
+	if maxBytes > 0 {
+		s.cacheMaxBytes = maxBytes
+	}
+	if maxFiles > 0 {
+		s.cacheMaxFiles = maxFiles
+	}
+	if minFreeBytes > 0 {
+		s.minFreeBytes = minFreeBytes
+	}
 }
 
 // SetALACService attaches the ALACService to StreamService.
@@ -170,14 +185,8 @@ func (s *StreamService) StreamTrack(w http.ResponseWriter, r *http.Request, trac
 		return
 	}
 
-	// 1. Determine total size
-	totalSize := track.Audio.FileSize
-	if totalSize <= 0 {
-		totalSize = track.Telegram.FileSize
-	}
-	if totalSize <= 0 {
-		totalSize = 10 * 1024 * 1024
-	}
+	// 1. Determine total size (0 means unknown; stream until Telegram EOF without fake 10 MiB clamping)
+	totalSize := knownTrackSize(track)
 
 	// 2. Determine mime type and normalize vendor mime types
 	audioType := strings.ToLower(strings.TrimSpace(track.Audio.Type))
@@ -338,10 +347,10 @@ func (s *StreamService) StreamTrack(w http.ResponseWriter, r *http.Request, trac
 		return
 	}
 
-	// 4. Handle Range Header
+	// 4. Handle Range Header (only when total size is known)
 	rangeHeader := r.Header.Get("Range")
 	var byteRange *ByteRange
-	if rangeHeader != "" {
+	if totalSize > 0 && rangeHeader != "" {
 		var err error
 		byteRange, err = ParseRange(rangeHeader, totalSize)
 		if errors.Is(err, ErrRangeNotSatisfiable) {
@@ -386,7 +395,11 @@ func (s *StreamService) StreamTrack(w http.ResponseWriter, r *http.Request, trac
 	}
 
 	// 6. Setup Response Headers
-	w.Header().Set("Accept-Ranges", "bytes")
+	if totalSize > 0 {
+		w.Header().Set("Accept-Ranges", "bytes")
+	} else {
+		w.Header().Set("Accept-Ranges", "none")
+	}
 	w.Header().Set("Content-Type", mimeType)
 	if w.Header().Get("Content-Disposition") == "" {
 		fallback := strings.ReplaceAll(filename, `"`, `_`)
@@ -395,14 +408,18 @@ func (s *StreamService) StreamTrack(w http.ResponseWriter, r *http.Request, trac
 	}
 
 	status := http.StatusOK
-	var contentLength int64 = totalSize
-
-	if byteRange != nil {
-		status = http.StatusPartialContent
-		contentLength = byteRange.Length
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", byteRange.Start, byteRange.End, totalSize))
+	streamLimit := totalSize
+	if streamLimit <= 0 {
+		streamLimit = math.MaxInt64
+	} else {
+		contentLength := totalSize
+		if byteRange != nil {
+			status = http.StatusPartialContent
+			contentLength = byteRange.Length
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", byteRange.Start, byteRange.End, totalSize))
+		}
+		w.Header().Set("Content-Length", strconv.FormatInt(contentLength, 10))
 	}
-	w.Header().Set("Content-Length", strconv.FormatInt(contentLength, 10))
 
 	// If HEAD request, emit headers and finish immediately
 	if r.Method == http.MethodHead {
@@ -425,10 +442,10 @@ func (s *StreamService) StreamTrack(w http.ResponseWriter, r *http.Request, trac
 		startOffset = byteRange.Start
 	}
 	if s.canUseTrackCache() && s.shouldUseTrackCache(track.ID, startOffset) {
-		s.streamWithCache(ctx, w, track, byteRange, totalSize)
+		s.streamWithCache(ctx, w, track, byteRange, streamLimit)
 		return
 	}
-	s.streamFromTelegram(ctx, w, track, byteRange, totalSize)
+	s.streamFromTelegram(ctx, w, track, byteRange, streamLimit)
 }
 
 func (s *StreamService) streamFromTelegram(
@@ -1083,17 +1100,24 @@ func (s *StreamService) GetTrack(ctx context.Context, id string) (*models.Track,
 
 // WarmTrack pre-resolves track information, checks Telegram worker availability, and pre-caches tracks.
 func (s *StreamService) WarmTrack(ctx context.Context, id string) {
+	if s.warmSem != nil {
+		select {
+		case s.warmSem <- struct{}{}:
+			defer func() { <-s.warmSem }()
+		case <-ctx.Done():
+			return
+		}
+	}
+
 	track, err := s.repo.GetByID(ctx, id)
 	if err != nil || track == nil {
 		return
 	}
 	logStream.Infof("Prewarming track %s (%s - %s)", track.ID, track.Audio.Artist, track.Audio.Title)
 	if s.alacService != nil && s.alacService.IsALACTrack(track) {
-		go func() {
-			bgCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-			defer cancel()
-			_, _ = s.alacService.EnsureDecodedFLAC(bgCtx, track)
-		}()
+		warmCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		defer cancel()
+		_, _ = s.alacService.EnsureDecodedFLAC(warmCtx, track)
 		return
 	}
 	if s.tgService == nil || !s.tgService.IsReady() || !s.canUseTrackCache() {

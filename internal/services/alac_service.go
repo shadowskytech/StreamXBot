@@ -30,8 +30,9 @@ type ALACService struct {
 	maxBytes  int64
 	maxFiles  int
 
-	locks   sync.Map // trackID -> *sync.Mutex
-	pruneMu sync.Mutex
+	locks        sync.Map // trackID -> *sync.Mutex
+	pruneMu      sync.Mutex
+	transcodeSem chan struct{}
 }
 
 // NewALACService creates and initializes a new ALACService.
@@ -55,12 +56,13 @@ func NewALACService(cfg *config.Config, tg *telegram.Service, mediaDir string) *
 	}
 
 	return &ALACService{
-		cfg:       cfg,
-		tgService: tg,
-		mediaDir:  mediaDir,
-		cacheDir:  cacheDir,
-		maxBytes:  maxBytes,
-		maxFiles:  maxFiles,
+		cfg:          cfg,
+		tgService:    tg,
+		mediaDir:     mediaDir,
+		cacheDir:     cacheDir,
+		maxBytes:     maxBytes,
+		maxFiles:     maxFiles,
+		transcodeSem: make(chan struct{}, 1), // limit ffmpeg concurrency on low-RAM VPS
 	}
 }
 
@@ -229,6 +231,15 @@ func (s *ALACService) EnsureDecodedFLAC(ctx context.Context, track *models.Track
 
 	if s.tgService == nil || !s.tgService.IsReady() {
 		return "", errors.New("telegram service not ready")
+	}
+
+	if s.transcodeSem != nil {
+		select {
+		case s.transcodeSem <- struct{}{}:
+			defer func() { <-s.transcodeSem }()
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
 	}
 
 	nowMs := time.Now().UnixMilli()

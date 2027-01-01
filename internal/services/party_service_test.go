@@ -120,7 +120,7 @@ func TestReconnectKeepsMemberConnectedAndDetachesOldSocket(t *testing.T) {
 	_ = readWSFrame(t, conn2) // welcome
 
 	// Wait briefly for conn1's defer cleanup to finish.
-	time.Sleep(50 * time.Millisecond)
+	time.Sleep(150 * time.Millisecond)
 
 	snap, perr := svc.GetParty(created.Code, rejoined.Token)
 	if perr != nil {

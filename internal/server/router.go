@@ -121,6 +121,7 @@ func New(cfg *config.Config, db *database.Client, tg *telegram.Service, filter *
 		trackSvc.SetR2StorageService(r2Storage)
 		alacSvc := services.NewALACService(cfg, tg, "stream_media")
 		streamSvc := services.NewStreamService(trackRepo, tg)
+		streamSvc.ApplyCacheConfig(cfg.TrackCacheMaxBytes, cfg.TrackCacheMaxFiles, cfg.TrackCacheMinFreeBytes)
 		streamSvc.SetALACService(alacSvc)
 		partySvc.SetWarmTrackFunc(func(trackID string) {
 			warmCtx, warmCancel := context.WithTimeout(partyCtx, 2*time.Minute)

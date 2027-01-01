@@ -48,6 +48,9 @@ type Config struct {
 	GuestPassword            string
 	AlacCacheMaxBytes        int64
 	AlacCacheMaxFiles        int
+	TrackCacheMaxBytes       int64
+	TrackCacheMaxFiles       int
+	TrackCacheMinFreeBytes   int64
 
 	// Listen Together / party server
 	PartyMaxMembers              int
@@ -170,6 +173,9 @@ func Load() *Config {
 		GuestPassword:            getEnv("GUEST_PASSWORD", ""),
 		AlacCacheMaxBytes:        getEnvInt64("ALAC_CACHE_MAX_BYTES", 5*1024*1024*1024),
 		AlacCacheMaxFiles:        getEnvInt("ALAC_CACHE_MAX_FILES", 200),
+		TrackCacheMaxBytes:       getEnvInt64("TRACK_CACHE_MAX_BYTES", 10*1024*1024*1024),
+		TrackCacheMaxFiles:       getEnvInt("TRACK_CACHE_MAX_FILES", 1000),
+		TrackCacheMinFreeBytes:   getEnvInt64("TRACK_CACHE_MIN_FREE_BYTES", 5*1024*1024*1024),
 
 		PartyMaxMembers:              getEnvInt("JAM_MAX_MEMBERS", 5),
 		PartyStateHeartbeatMS:        getEnvInt("JAM_STATE_HEARTBEAT_MS", 5000),

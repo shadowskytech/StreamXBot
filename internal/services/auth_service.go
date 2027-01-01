@@ -71,25 +71,28 @@ func (s *AuthService) SetAccessControlRepository(repo repository.AccessControlRe
 }
 
 func (s *AuthService) getSecretCandidates() [][]byte {
-	candidates := make([][]byte, 0, 3)
-	if s.cfg.SecretKey != "" {
-		candidates = append(candidates, []byte(s.cfg.SecretKey))
+	candidates := make([][]byte, 0, 2)
+	if s.cfg != nil {
+		if s.cfg.SecretKey != "" {
+			candidates = append(candidates, []byte(s.cfg.SecretKey))
+		}
+		if s.cfg.BotToken != "" {
+			candidates = append(candidates, []byte(s.cfg.BotToken))
+		}
 	}
-	if s.cfg.BotToken != "" {
-		candidates = append(candidates, []byte(s.cfg.BotToken))
-	}
-	candidates = append(candidates, []byte("SHA234567JDNKDNSNNFNDKSMSERTYUWERTY"))
 	return candidates
 }
 
 func (s *AuthService) primarySecret() []byte {
-	if s.cfg.SecretKey != "" {
-		return []byte(s.cfg.SecretKey)
+	if s.cfg != nil {
+		if s.cfg.SecretKey != "" {
+			return []byte(s.cfg.SecretKey)
+		}
+		if s.cfg.BotToken != "" {
+			return []byte(s.cfg.BotToken)
+		}
 	}
-	if s.cfg.BotToken != "" {
-		return []byte(s.cfg.BotToken)
-	}
-	return []byte("SHA234567JDNKDNSNNFNDKSMSERTYUWERTY")
+	return nil
 }
 
 // CanonUsername validates and returns lowercase username if valid.
@@ -362,18 +365,24 @@ func (s *AuthService) ValidateTelegramWidget(req models.TelegramWidgetRequest) (
 
 // CreateToken creates a signed token interoperable with Python StreamXBot.
 func (s *AuthService) CreateToken(u *models.User) (string, error) {
+	secret := s.primarySecret()
+	if len(secret) == 0 {
+		return "", errors.New("auth secret key is not configured")
+	}
+
 	now := time.Now().Unix()
 	exp := now + (365 * 24 * 60 * 60) // 1 year
 
 	payload := map[string]any{
-		"uid":         u.ID,
-		"user_id":     u.ID,
-		"userid":      u.ID,
-		"iat":         now,
-		"exp":         exp,
-		"first_name":  u.FirstName,
-		"photo_url":   u.PhotoURL,
-		"profile_url": u.ProfileURL,
+		"uid":           u.ID,
+		"user_id":       u.ID,
+		"userid":        u.ID,
+		"token_version": u.TokenVersion,
+		"iat":           now,
+		"exp":           exp,
+		"first_name":    u.FirstName,
+		"photo_url":     u.PhotoURL,
+		"profile_url":   u.ProfileURL,
 	}
 
 	payloadBytes, err := json.Marshal(payload)
@@ -382,7 +391,6 @@ func (s *AuthService) CreateToken(u *models.User) (string, error) {
 	}
 
 	payloadB64 := base64.RawURLEncoding.EncodeToString(payloadBytes)
-	secret := s.primarySecret()
 
 	h := hmac.New(sha256.New, secret)
 	h.Write([]byte(payloadB64))
@@ -393,6 +401,11 @@ func (s *AuthService) CreateToken(u *models.User) (string, error) {
 
 // CreateGuestToken creates a signed token with uid="__api__" for guest/API sessions.
 func (s *AuthService) CreateGuestToken() (string, error) {
+	secret := s.primarySecret()
+	if len(secret) == 0 {
+		return "", errors.New("auth secret key is not configured")
+	}
+
 	now := time.Now().Unix()
 	exp := now + (365 * 24 * 60 * 60) // 1 year
 
@@ -413,7 +426,6 @@ func (s *AuthService) CreateGuestToken() (string, error) {
 	}
 
 	payloadB64 := base64.RawURLEncoding.EncodeToString(payloadBytes)
-	secret := s.primarySecret()
 
 	h := hmac.New(sha256.New, secret)
 	h.Write([]byte(payloadB64))
@@ -506,6 +518,9 @@ func (s *AuthService) VerifyTokenClaims(rawToken string) (*models.TokenClaims, e
 		}
 
 		claims.UserID = uid
+		if tv, ok := rawMap["token_version"].(float64); ok {
+			claims.TokenVersion = int(tv)
+		}
 		if fn, ok := rawMap["first_name"].(string); ok {
 			claims.FirstName = fn
 		}
@@ -570,7 +585,31 @@ func (s *AuthService) VerifyTokenClaims(rawToken string) (*models.TokenClaims, e
 	}
 
 	claims.UserID = uid
+	if tv, ok := rawMap["token_version"].(float64); ok {
+		claims.TokenVersion = int(tv)
+	}
 	return claims, nil
+}
+
+// ValidateUserSession verifies that a non-guest user is active and matches the current token_version.
+func (s *AuthService) ValidateUserSession(ctx context.Context, claims *models.TokenClaims) error {
+	if claims == nil || claims.IsGuest || claims.UserID <= 0 || s.userRepo == nil {
+		return nil
+	}
+	u, err := s.userRepo.GetUserByID(ctx, claims.UserID)
+	if err != nil {
+		return err
+	}
+	if u == nil {
+		return errors.New("user account not found")
+	}
+	if strings.EqualFold(u.Status, "locked") {
+		return errors.New("user account is locked")
+	}
+	if claims.TokenVersion != u.TokenVersion {
+		return errors.New("session has been revoked")
+	}
+	return nil
 }
 
 // VerifyToken verifies token signature and returns the user ID (or 0 for guest tokens).

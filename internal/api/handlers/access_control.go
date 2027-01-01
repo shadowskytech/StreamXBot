@@ -81,33 +81,9 @@ func (h *AccessControlHandler) Routes(r chi.Router) {
 	})
 }
 
-// checkAdmin verifies that the caller has admin permissions (owner, sudo, or valid guest password).
+// checkAdmin verifies that the caller has admin permissions (owner or sudo; guests rejected).
 func (h *AccessControlHandler) checkAdmin(r *http.Request) (int64, error) {
-	if middleware.IsGuest(r.Context()) {
-		return 0, nil
-	}
-
-	userID, ok := middleware.GetUserID(r.Context())
-	if !ok || userID <= 0 {
-		return 0, fmt.Errorf("authentication required")
-	}
-
-	if len(h.cfg.OwnerIDs) == 0 && len(h.cfg.SudoUsers) == 0 {
-		return userID, nil
-	}
-
-	for _, oid := range h.cfg.OwnerIDs {
-		if oid == userID {
-			return userID, nil
-		}
-	}
-	for _, sid := range h.cfg.SudoUsers {
-		if sid == userID {
-			return userID, nil
-		}
-	}
-
-	return 0, fmt.Errorf("forbidden: administrator privileges required")
+	return middleware.RequireAdminUserID(r, h.cfg)
 }
 
 // GetPolicy handles GET /admin/access/policy.
@@ -530,9 +506,44 @@ func (h *AccessControlHandler) RevokeSessions(w http.ResponseWriter, r *http.Req
 	})
 }
 
+func (h *AccessControlHandler) checkChatMembership(chatID, targetUserID int64) (string, bool) {
+	if h.cfg.BotToken == "" || targetUserID <= 0 {
+		return "missing_bot_token_or_user", false
+	}
+
+	url := fmt.Sprintf("https://api.telegram.org/bot%s/getChatMember?chat_id=%d&user_id=%d",
+		h.cfg.BotToken, chatID, targetUserID)
+	resp, err := h.httpClient.Get(url)
+	if err != nil || resp == nil {
+		return "check_unreachable", false
+	}
+	defer resp.Body.Close()
+
+	bodyBytes, _ := io.ReadAll(resp.Body)
+	var tgResp struct {
+		OK     bool `json:"ok"`
+		Result struct {
+			Status string `json:"status"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(bodyBytes, &tgResp) != nil || !tgResp.OK {
+		return "error_or_not_found", false
+	}
+
+	isMember := tgResp.Result.Status == "member" ||
+		tgResp.Result.Status == "administrator" ||
+		tgResp.Result.Status == "creator"
+	return tgResp.Result.Status, isMember
+}
+
 // Reverify handles POST /admin/access/reverify.
 // Checks membership status of a given user (or caller) in configured required Telegram chats.
 func (h *AccessControlHandler) Reverify(w http.ResponseWriter, r *http.Request) {
+	if _, err := h.checkAdmin(r); err != nil {
+		api.RespondError(w, http.StatusForbidden, err.Error())
+		return
+	}
+
 	var targetUserID int64
 	var req struct {
 		UserID int64 `json:"user_id"`
@@ -564,49 +575,17 @@ func (h *AccessControlHandler) Reverify(w http.ResponseWriter, r *http.Request) 
 	allPassed := true
 
 	for _, chat := range policy.RequiredChats {
-		st := ChatStatus{
+		status, isMember := h.checkChatMembership(chat.ChatID, targetUserID)
+		if !isMember {
+			allPassed = false
+		}
+		results = append(results, ChatStatus{
 			ChatID:     chat.ChatID,
 			Title:      chat.Title,
 			InviteLink: chat.InviteLink,
-			Status:     "unknown",
-		}
-
-		if h.cfg.BotToken != "" && targetUserID > 0 {
-			url := fmt.Sprintf("https://api.telegram.org/bot%s/getChatMember?chat_id=%d&user_id=%d",
-				h.cfg.BotToken, chat.ChatID, targetUserID)
-			resp, err := h.httpClient.Get(url)
-			if err == nil && resp != nil {
-				defer resp.Body.Close()
-				bodyBytes, _ := io.ReadAll(resp.Body)
-				var tgResp struct {
-					OK     bool `json:"ok"`
-					Result struct {
-						Status string `json:"status"`
-					} `json:"result"`
-				}
-				if json.Unmarshal(bodyBytes, &tgResp) == nil && tgResp.OK {
-					st.Status = tgResp.Result.Status
-					if st.Status == "member" || st.Status == "administrator" || st.Status == "creator" {
-						st.IsMember = true
-					} else {
-						st.IsMember = false
-						allPassed = false
-					}
-				} else {
-					st.Status = "error_or_not_found"
-					allPassed = false
-				}
-			} else {
-				st.Status = "check_unreachable"
-				allPassed = false
-			}
-		} else {
-			// No bot token configured or user ID 0, mark as bypass/mock passed
-			st.IsMember = true
-			st.Status = "bypassed_no_bot_token"
-		}
-
-		results = append(results, st)
+			IsMember:   isMember,
+			Status:     status,
+		})
 	}
 
 	api.RespondJSON(w, http.StatusOK, map[string]any{

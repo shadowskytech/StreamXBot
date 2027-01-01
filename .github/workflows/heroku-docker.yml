@@ -1,10 +1,6 @@
 name: Heroku (Docker web deploy)
 
 on:
-  push:
-    branches:
-      - main
-
   workflow_dispatch:
     inputs:
       heroku_app_name:
