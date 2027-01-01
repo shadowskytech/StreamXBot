@@ -15,6 +15,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"streamgo/internal/api"
+	"streamgo/internal/api/middleware"
 	"streamgo/internal/repository"
 	"streamgo/internal/services"
 )
@@ -73,6 +74,7 @@ type MediaExtraHandler struct {
 	trackSvc  *services.TrackService
 	lyricsSvc *services.LyricsEnrichmentService
 	trackRepo repository.TrackRepository
+	authSvc   *services.AuthService
 }
 
 // NewMediaExtraHandler creates a new MediaExtraHandler.
@@ -84,14 +86,26 @@ func NewMediaExtraHandler(trackSvc *services.TrackService, lyricsSvc *services.L
 	}
 }
 
+// SetAuthService attaches an AuthService so lyrics routes require authentication.
+func (h *MediaExtraHandler) SetAuthService(authSvc *services.AuthService) {
+	h.authSvc = authSvc
+}
+
 // Routes mounts cover and lyrics endpoints on Chi router.
 func (h *MediaExtraHandler) Routes(r chi.Router) {
+	// Cover artwork remains reachable because Android image loaders do not attach StreamX auth headers.
 	r.Get("/covers/file/{file_key}.png", h.GetCoverFile)
 	r.Head("/covers/file/{file_key}.png", h.GetCoverFile)
 	r.Get("/cover/{id}", h.GetCoverRedirect)
 	r.Head("/cover/{id}", h.GetCoverRedirect)
-	r.Get("/lyrics/{id}", h.GetLyrics)
-	r.Get("/tracks/{id}/lyrics", h.GetLyrics)
+
+	r.Group(func(sub chi.Router) {
+		if h.authSvc != nil {
+			sub.Use(middleware.RequireAuth(h.authSvc))
+		}
+		sub.Get("/lyrics/{id}", h.GetLyrics)
+		sub.Get("/tracks/{id}/lyrics", h.GetLyrics)
+	})
 }
 
 

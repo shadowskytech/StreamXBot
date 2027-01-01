@@ -32,19 +32,25 @@ func NewTrackHandler(svc *services.TrackService, authSvc *services.AuthService, 
 
 // Routes mounts track endpoints on the given Chi router.
 func (h *TrackHandler) Routes(r chi.Router) {
-	r.Get("/tracks", h.List)
-	r.Get("/browse", h.List)
-	r.Get("/search", h.Search)
-	r.Get("/tracks/search", h.Search)
-	r.Get("/tracks/random", h.Random)
-	r.Get("/tracks/shuffle", h.Random)
-	r.Get("/library/shuffle", h.Random)
-	r.Get("/tracks/{id}", h.GetByID)
+	// Keep /tracks and /browse reachable for StreamX endpoint validation, returning empty items until authenticated.
+	if h.authSvc != nil {
+		r.With(middleware.OptionalAuth(h.authSvc)).Get("/tracks", h.List)
+		r.With(middleware.OptionalAuth(h.authSvc)).Get("/browse", h.List)
+	} else {
+		r.Get("/tracks", h.List)
+		r.Get("/browse", h.List)
+	}
 
 	r.Group(func(sub chi.Router) {
 		if h.authSvc != nil {
 			sub.Use(middleware.RequireAuth(h.authSvc))
 		}
+		sub.Get("/search", h.Search)
+		sub.Get("/tracks/search", h.Search)
+		sub.Get("/tracks/random", h.Random)
+		sub.Get("/tracks/shuffle", h.Random)
+		sub.Get("/library/shuffle", h.Random)
+		sub.Get("/tracks/{id}", h.GetByID)
 		sub.Delete("/tracks/{id}", h.Delete)
 		sub.Delete("/admin/tracks/delete", h.AdminDelete)
 		sub.Post("/admin/tracks/delete", h.AdminDelete)
@@ -57,6 +63,20 @@ func (h *TrackHandler) List(w http.ResponseWriter, r *http.Request) {
 	perPage := api.ParseQueryInt(r, "per_page", 20)
 	if limit := api.ParseQueryInt(r, "limit", 0); limit > 0 {
 		perPage = limit
+	}
+
+	if h.authSvc != nil {
+		_, hasUser := middleware.GetUserID(r.Context())
+		if !hasUser && !middleware.IsGuest(r.Context()) {
+			api.RespondJSON(w, http.StatusOK, map[string]any{
+				"ok":       true,
+				"page":     page,
+				"per_page": perPage,
+				"total":    0,
+				"items":    []any{},
+			})
+			return
+		}
 	}
 
 	sortField := strings.TrimSpace(r.URL.Query().Get("sort"))

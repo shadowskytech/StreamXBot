@@ -10,11 +10,12 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/go-chi/chi/v5/middleware"
+	chimiddleware "github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/cors"
 
 	"streamgo/internal/api"
 	"streamgo/internal/api/handlers"
+	"streamgo/internal/api/middleware"
 	"streamgo/internal/config"
 	"streamgo/internal/database"
 	"streamgo/internal/logger"
@@ -55,11 +56,11 @@ func New(cfg *config.Config, db *database.Client, tg *telegram.Service, filter *
 	}
 
 	// Global Middlewares
-	r.Use(middleware.RequestID)
-	r.Use(middleware.RealIP)
+	r.Use(chimiddleware.RequestID)
+	r.Use(chimiddleware.RealIP)
 	// Toggleable HTTP request logger: completely silent when APILogs is false
 	r.Use(logger.HTTPMiddleware(cfg.APILogs))
-	r.Use(middleware.Recoverer)
+	r.Use(chimiddleware.Recoverer)
 
 	// CORS Configuration
 	corsOrigins := []string{"*"}
@@ -93,15 +94,6 @@ func New(cfg *config.Config, db *database.Client, tg *telegram.Service, filter *
 	partyHandler.Routes(r)
 	go partySvc.StartHeartbeat(partyCtx)
 	go partySvc.StartSweeper(partyCtx)
-
-	// API Documentation Routes (Swagger UI & ReDoc)
-	r.Get("/docs", s.handleDocs)
-	r.Get("/docs/*", s.handleDocs)
-	r.Head("/docs", s.handleDocs)
-	r.Get("/redoc", s.handleRedoc)
-	r.Head("/redoc", s.handleRedoc)
-	r.Get("/openapi.json", s.handleOpenAPISpec)
-	r.Head("/openapi.json", s.handleOpenAPISpec)
 
 	// Mount Domain Routes when MongoDB is available
 	if db != nil {
@@ -149,6 +141,7 @@ func New(cfg *config.Config, db *database.Client, tg *telegram.Service, filter *
 		playlistHandler := handlers.NewPlaylistHandler(favPlaylistSvc, authSvc)
 		authHandler := handlers.NewAuthHandler(cfg, authSvc)
 		mediaExtraHandler := handlers.NewMediaExtraHandler(trackSvc, lyricsSvc, trackRepo)
+		mediaExtraHandler.SetAuthService(authSvc)
 		sourcesHandler := handlers.NewSourcesHandler(cfg, filter, authSvc)
 		discordHandler := handlers.NewDiscordHandler(discordSvc)
 		historyHandler := handlers.NewHistoryHandler(histSvc, authSvc)
@@ -157,23 +150,35 @@ func New(cfg *config.Config, db *database.Client, tg *telegram.Service, filter *
 		shareHandler := handlers.NewShareHandler(trackRepo, favRepo, cfg)
 		recapHandler := handlers.NewRecapHandler(recapSvc, authSvc)
 
-		// Register routes
+		// Public auth/admin/endpoint-check routes (admin endpoints enforce RequireAdminUserID/X-Secret-Key)
 		trackHandler.Routes(r)
-		topicHandler.Routes(r)
-		streamHandler.Routes(r)
-		artistHandler.Routes(r)
-		albumHandler.Routes(r)
-		favHandler.Routes(r)
-		playlistHandler.Routes(r)
 		authHandler.Routes(r)
 		mediaExtraHandler.Routes(r)
 		sourcesHandler.Routes(r)
-		discordHandler.Routes(r)
-		historyHandler.Routes(r)
-		dailyHandler.Routes(r)
 		accessHandler.Routes(r)
-		shareHandler.Routes(r)
-		recapHandler.Routes(r)
+
+		// Authenticated library, streaming, docs, and share routes
+		r.Group(func(authR chi.Router) {
+			authR.Use(middleware.RequireAuth(authSvc))
+			authR.Get("/docs", s.handleDocs)
+			authR.Get("/docs/*", s.handleDocs)
+			authR.Head("/docs", s.handleDocs)
+			authR.Get("/redoc", s.handleRedoc)
+			authR.Head("/redoc", s.handleRedoc)
+			authR.Get("/openapi.json", s.handleOpenAPISpec)
+			authR.Head("/openapi.json", s.handleOpenAPISpec)
+			topicHandler.Routes(authR)
+			streamHandler.Routes(authR)
+			artistHandler.Routes(authR)
+			albumHandler.Routes(authR)
+			favHandler.Routes(authR)
+			playlistHandler.Routes(authR)
+			discordHandler.Routes(authR)
+			historyHandler.Routes(authR)
+			dailyHandler.Routes(authR)
+			shareHandler.Routes(authR)
+			recapHandler.Routes(authR)
+		})
 	}
 
 	// SPA & Static Asset Catch-All Handler
